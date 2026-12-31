@@ -203,6 +203,8 @@ struct RouteRetryState: Equatable {
   var redoHistory = [String: [DeviceProfile]]()
   var timer: Timer?
   var refreshInFlight = false
+  var refreshGeneration: UInt64 = 0
+  var refreshQueued = false
   var sleeping = false
   var pendingUpdates = Set<String>()
   var resumeSelectionUID: String?
@@ -295,13 +297,16 @@ struct RouteRetryState: Equatable {
     rememberSelection()
     cancelDragEdit()
     sleeping = true
+    refreshGeneration &+= 1
+    refreshQueued = false
     stopAll()
   }
   func handleDidWake() {
     sleeping = false
+    refreshGeneration &+= 1
     failedRouteState.removeAll()
     pendingUpdates.removeAll()
-    stalledRoutes.removeAll()
+    stalledRoutes = stalledRoutes.intersection(creatingRoutes)
     if readyForAudio { refresh() }
   }
   func shouldTearDownRoute(device: OutputDevice?, stats: [String: Double]) -> Bool {
@@ -345,8 +350,13 @@ struct RouteRetryState: Equatable {
   var profileLabel: String { activePreset?.name ?? "Custom EQ · unsaved" }
   var rate: Double { physical.first { $0.uid == selectedUID }?.sampleRate ?? 48000 }
   func refresh() {
-    guard !sleeping, !refreshInFlight else { return }
+    guard !sleeping else { return }
+    if refreshInFlight {
+      refreshQueued = true
+      return
+    }
     refreshInFlight = true
+    let generation = refreshGeneration
     // Handles stay alive until their queued snapshot completes; all HAL teardown shares this queue.
     let capturedRoutes = routes.mapValues { UInt(bitPattern: $0) }
     routeCreationQueue.async { [weak self] in
@@ -359,8 +369,17 @@ struct RouteRetryState: Equatable {
       Task { @MainActor [weak self] in
         guard let self else { return }
         self.refreshInFlight = false
-        guard !self.sleeping, let data = deviceText.data(using: .utf8),
-          let list = try? JSONDecoder().decode([OutputDevice].self, from: data) else { return }
+        let runQueued = self.refreshQueued
+        self.refreshQueued = false
+        guard !self.sleeping, self.refreshGeneration == generation else {
+          if runQueued && !self.sleeping { self.refresh() }
+          return
+        }
+        guard let data = deviceText.data(using: .utf8),
+          let list = try? JSONDecoder().decode([OutputDevice].self, from: data) else {
+          if runQueued { self.refresh() }
+          return
+        }
         let connectedUIDs = Set(list.map(\.uid))
         self.failedRouteState = self.failedRouteState.filter { connectedUIDs.contains($0.key) }
         if self.devices != list { self.devices = list }
@@ -537,13 +556,21 @@ struct RouteRetryState: Equatable {
             ? "EQ is paused for \(device.name) while comparing original sound."
             : "EQ is on for \(device.name). Native volume controls remain available."
         } else {
-          // Preserve the preference across temporary Bluetooth/wake/rate-change transitions.
-          // Retry with bounded backoff for transient failures, or immediately when device state changes.
-          self.recordRouteFailure(for: device, permanent: false)
-          self.message = error
+          self.handleRouteCreationFailure(uid: uid, device: device, error: error)
         }
       }
     }
+  }
+  func handleRouteCreationFailure(uid: String, device: OutputDevice, error: String) {
+    guard readyForAudio, !sleeping else { return }
+    guard library.profiles[uid]?.routeEnabled == true else {
+      message = "EQ is off for this device. It plays normally."
+      return
+    }
+    // Preserve the preference across temporary Bluetooth/wake/rate-change transitions.
+    // Retry with bounded backoff for transient failures, or immediately when device state changes.
+    recordRouteFailure(for: device, permanent: false)
+    message = error
   }
   func toggleRoute() {
     let uid = selectedUID
@@ -596,7 +623,7 @@ struct RouteRetryState: Equatable {
     routes.removeAll()
     stats.removeAll()
     pendingUpdates.removeAll()
-    stalledRoutes.removeAll()
+    stalledRoutes = stalledRoutes.intersection(creatingRoutes)
     for route in oldRoutes { destroyRoute(route) }
   }
   func shutdown(completion: @escaping () -> Void) {

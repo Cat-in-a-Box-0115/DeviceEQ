@@ -363,6 +363,28 @@ import Foundation
     recoveryStore.markRouteStalled(uid: btUID, generation: 2)
     assert(recoveryStore.stalledRoutes.contains(btUID), "Current stall timer must mark route unavailable")
 
+    // A stalled in-flight creation stays marked unavailable across sleep/wake instead of regressing to .starting.
+    recoveryStore.devices = [btStereo48]
+    recoveryStore.library.profiles[btUID] = DeviceProfile(uid: btUID, deviceName: btStereo48.name, routeEnabled: true)
+    let genBeforeSleep = recoveryStore.refreshGeneration
+    recoveryStore.handleWillSleep()
+    assert(recoveryStore.refreshGeneration != genBeforeSleep, "Sleep must advance refreshGeneration")
+    assert(recoveryStore.stalledRoutes.contains(btUID), "In-flight stalled route must stay stalled")
+    let genBeforeWake = recoveryStore.refreshGeneration
+    recoveryStore.handleDidWake()
+    assert(recoveryStore.refreshGeneration != genBeforeWake, "Wake must advance refreshGeneration")
+    assert(recoveryStore.eqState(uid: btUID) == .unavailable, "Hung in-flight creation must stay .unavailable after wake")
+    recoveryStore.creatingRoutes.remove(btUID)
+    recoveryStore.stalledRoutes.remove(btUID)
+
+    // In-flight route failure after the user turns EQ off must not record a retry failure or overwrite the off message.
+    recoveryStore.readyForAudio = true
+    recoveryStore.library.profiles[btUID]?.routeEnabled = false
+    recoveryStore.failedRouteState.removeAll()
+    recoveryStore.handleRouteCreationFailure(uid: btUID, device: btStereo48, error: "Transient HAL error")
+    assert(recoveryStore.failedRouteState[btUID] == nil, "Cancelled route failure must not record retry backoff")
+    assert(recoveryStore.message.contains("EQ is off"), "Cancelled route failure must preserve off status")
+
     print("Model regression checks passed: enable/bypass, Undo/Redo routing isolation, rapid toggle intent, named-profile replacement, active profile, reload, graph interaction/drag/deselect, and sleep/wake/reconnect recovery. No audio capture or personal profiles used.")
   }
 }
