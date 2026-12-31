@@ -182,7 +182,14 @@ func configFor(_ p: DeviceProfile, rate: Double) -> DEQConfig {
   }
   return c
 }
+struct RouteRetryState: Equatable {
+  var deviceState: String
+  var attempts: Int
+  var nextRetryAt: Date
+  var permanent: Bool
+}
 @MainActor final class Store: ObservableObject {
+  static let maxTransientRouteRetries = 3
   @Published var devices = [OutputDevice]()
   @Published var library = Library()
   @Published var selectedUID = ""
@@ -202,8 +209,11 @@ func configFor(_ p: DeviceProfile, rate: Double) -> DEQConfig {
   var readyForAudio = false
   var creatingRoutes = Set<String>()
   @Published var stalledRoutes = Set<String>()
-  var failedRouteState = [String: String]()
-  func deviceState(_ device: OutputDevice) -> String { "\(device.channels):\(device.sampleRate)" }
+  var creationGeneration = [String: UInt64]()
+  var failedRouteState = [String: RouteRetryState]()
+  private var workspaceObservers = [NSObjectProtocol]()
+  private var dragSession: (uid: String, before: DeviceProfile, pushedUndo: Bool)?
+  func deviceState(_ device: OutputDevice) -> String { "\(device.id):\(device.channels):\(device.sampleRate)" }
   let routeCreationQueue = DispatchQueue(label: "DeviceEQ.route-construction")
   let displayCache = EQDisplayCache()
   let storage: URL
@@ -264,23 +274,59 @@ func configFor(_ p: DeviceProfile, rate: Double) -> DEQConfig {
     timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
       Task { @MainActor in self?.refresh() }
     }
-    NSWorkspace.shared.notificationCenter.addObserver(
-      forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
-    ) { [weak self] _ in
-      Task { @MainActor in
-        self?.rememberSelection()
-        self?.sleeping = true
-        self?.stopAll()
-      }
+    workspaceObservers.append(
+      NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated { self?.handleWillSleep() }
+      })
+    workspaceObservers.append(
+      NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+      ) { [weak self] _ in
+        MainActor.assumeIsolated { self?.handleDidWake() }
+      })
+  }
+  deinit {
+    let center = NSWorkspace.shared.notificationCenter
+    for observer in workspaceObservers { center.removeObserver(observer) }
+  }
+  func handleWillSleep() {
+    rememberSelection()
+    cancelDragEdit()
+    sleeping = true
+    stopAll()
+  }
+  func handleDidWake() {
+    sleeping = false
+    failedRouteState.removeAll()
+    pendingUpdates.removeAll()
+    stalledRoutes.removeAll()
+    if readyForAudio { refresh() }
+  }
+  func shouldTearDownRoute(device: OutputDevice?, stats: [String: Double]) -> Bool {
+    guard let device else { return true }
+    if (stats["invalid"] ?? 0) > 0 { return true }
+    if device.channels != 2 { return true }
+    if abs((stats["sampleRate"] ?? 0) - device.sampleRate) > 1 { return true }
+    if let physicalID = stats["physical"], UInt32(physicalID) != device.id { return true }
+    return false
+  }
+  func canAttemptRouteStart(for device: OutputDevice, now: Date = Date()) -> Bool {
+    guard let entry = failedRouteState[device.uid], entry.deviceState == deviceState(device) else {
+      return true
     }
-    NSWorkspace.shared.notificationCenter.addObserver(
-      forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-    ) { [weak self] _ in
-      Task { @MainActor in
-        self?.sleeping = false
-        self?.refresh()
-      }
-    }
+    if entry.permanent || entry.attempts > Self.maxTransientRouteRetries { return false }
+    return now >= entry.nextRetryAt
+  }
+  func recordRouteFailure(for device: OutputDevice, permanent: Bool, now: Date = Date()) {
+    let state = deviceState(device)
+    let prior = failedRouteState[device.uid]
+    let attempts = (prior?.deviceState == state ? (prior?.attempts ?? 0) : 0) + 1
+    let delay = pow(2.0, Double(max(0, attempts - 1)))
+    failedRouteState[device.uid] = RouteRetryState(
+      deviceState: state, attempts: attempts, nextRetryAt: now.addingTimeInterval(delay),
+      permanent: permanent)
   }
   var physical: [OutputDevice] { devices.filter { !$0.isVirtual && !$0.managed } }
   var current: DeviceProfile {
@@ -326,20 +372,21 @@ func configFor(_ p: DeviceProfile, rate: Double) -> DEQConfig {
         for (uid, text) in routeTexts where self.routes[uid].map({ UInt(bitPattern: $0) }) == capturedRoutes[uid] {
           if let data = text.data(using: .utf8),
             let values = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            self.stats[uid] = values.compactMapValues { ($0 as? NSNumber)?.doubleValue }
-            if (self.stats[uid]?["invalid"] ?? 0) > 0
-              || !self.physical.contains(where: { $0.uid == uid })
-              || abs((self.stats[uid]?["sampleRate"] ?? 0)
-                - (self.physical.first { $0.uid == uid }?.sampleRate ?? 0)) > 1 {
+            let numericStats = values.compactMapValues { ($0 as? NSNumber)?.doubleValue }
+            self.stats[uid] = numericStats
+            let matchedDevice = self.physical.first { $0.uid == uid }
+            if self.shouldTearDownRoute(device: matchedDevice, stats: numericStats) {
               if let route = self.routes.removeValue(forKey: uid) { self.destroyRoute(route) }
               self.stats.removeValue(forKey: uid)
+              self.pendingUpdates.remove(uid)
               self.message = "Output changed or disconnected; its EQ route was stopped."
             }
           }
         }
+        let now = Date()
         for d in self.physical where self.readyForAudio
           && self.library.profiles[d.uid]?.routeEnabled == true && self.routes[d.uid] == nil
-          && self.failedRouteState[d.uid] != self.deviceState(d) { self.start(uid: d.uid) }
+          && self.canAttemptRouteStart(for: d, now: now) { self.start(uid: d.uid) }
         for uid in self.pendingUpdates { self.apply(uid: uid) }
       }
     }
@@ -356,6 +403,7 @@ func configFor(_ p: DeviceProfile, rate: Double) -> DEQConfig {
     } catch { message = "Could not save profiles: \(error.localizedDescription)"; operationError = message }
   }
   func edit(_ mutate: (inout DeviceProfile) -> Void) {
+    cancelDragEdit()
     guard !selectedUID.isEmpty else { return }
     let before = current
     var p = before
@@ -380,6 +428,47 @@ func configFor(_ p: DeviceProfile, rate: Double) -> DEQConfig {
     apply(uid: selectedUID)
     save()
   }
+  func beginDragEdit() {
+    guard !selectedUID.isEmpty else { return }
+    dragSession = (uid: selectedUID, before: current, pushedUndo: false)
+  }
+  func updateDragBand(id: UUID, frequency: Double, gain: Double) {
+    guard !selectedUID.isEmpty else { return }
+    if dragSession?.uid != selectedUID { beginDragEdit() }
+    let beforeFrame = current
+    var p = beforeFrame
+    guard let index = p.bands.firstIndex(where: { $0.id == id }) else { return }
+    p.bands[index].frequency = min(frequency, max(20, rate * 0.49))
+    if !GraphPlotGeometry.isGainless(p.bands[index].type) {
+      p.bands[index].gain = gain
+    }
+    guard p != beforeFrame else { return }
+    if var curves = p.curves {
+      var c = configFor(p, rate: rate)
+      curves.correction = curves.frequency.map { DEQResponseDB(&c, $0, 0) }
+      curves.predicted = zip(curves.measurement, curves.correction).map(+)
+      p.curves = curves
+      p.metadata["editedAfterFit"] = "true"
+    }
+    guard validate(p, rate: rate) else { return }
+    if var session = dragSession, !session.pushedUndo {
+      history[selectedUID, default: []].append(session.before)
+      if history[selectedUID]!.count > 100 { history[selectedUID]!.removeFirst() }
+      redoHistory[selectedUID] = []
+      session.pushedUndo = true
+      dragSession = session
+    }
+    library.profiles[selectedUID] = p
+    apply(uid: selectedUID)
+  }
+  func endDragEdit() {
+    guard let session = dragSession else { return }
+    dragSession = nil
+    if session.pushedUndo { save() }
+  }
+  func cancelDragEdit() {
+    endDragEdit()
+  }
   func apply(uid: String) {
     guard let p = library.profiles[uid], let r = routes[uid] else { return }
     var c = configFor(p, rate: physical.first { $0.uid == uid }?.sampleRate ?? 48000)
@@ -394,9 +483,21 @@ func configFor(_ p: DeviceProfile, rate: Double) -> DEQConfig {
     guard readyForAudio, !creatingRoutes.contains(uid), let profile = library.profiles[uid],
       let device = physical.first(where: { $0.uid == uid })
     else { return }
+    if device.channels != 2 {
+      recordRouteFailure(for: device, permanent: true)
+      message = "This prototype requires a stereo output (exactly two channels)."
+      return
+    }
+    if !validate(profile, rate: device.sampleRate) {
+      recordRouteFailure(for: device, permanent: true)
+      message = "One or more EQ bands exceed \(device.name)’s current sample rate (\(Int(device.sampleRate)) Hz)."
+      return
+    }
     creatingRoutes.insert(uid)
+    let generation = (creationGeneration[uid] ?? 0) &+ 1
+    creationGeneration[uid] = generation
     DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
-      self?.markRouteStalled(uid: uid)
+      self?.markRouteStalled(uid: uid, generation: generation)
     }
     message = "Turning on EQ for \(device.name)…"
     let configuration = configFor(profile, rate: device.sampleRate)
@@ -417,9 +518,16 @@ func configFor(_ p: DeviceProfile, rate: Double) -> DEQConfig {
         self.stalledRoutes.remove(uid)
         if let route {
           guard self.readyForAudio, !self.sleeping, self.library.profiles[uid]?.routeEnabled == true,
-            self.physical.contains(where: { $0.uid == uid })
+            let liveDevice = self.physical.first(where: { $0.uid == uid })
           else {
             self.destroyRoute(route)
+            return
+          }
+          guard liveDevice.id == device.id, liveDevice.channels == device.channels,
+            abs(liveDevice.sampleRate - device.sampleRate) <= 1
+          else {
+            self.destroyRoute(route)
+            self.refresh()
             return
           }
           self.failedRouteState.removeValue(forKey: uid)
@@ -429,9 +537,9 @@ func configFor(_ p: DeviceProfile, rate: Double) -> DEQConfig {
             ? "EQ is paused for \(device.name) while comparing original sound."
             : "EQ is on for \(device.name). Native volume controls remain available."
         } else {
-          // Preserve the preference across temporary Bluetooth/telephone formats.
-          // Retry only after device format/reconnection changes, or explicit off/on.
-          self.failedRouteState[uid] = self.deviceState(device)
+          // Preserve the preference across temporary Bluetooth/wake/rate-change transitions.
+          // Retry with bounded backoff for transient failures, or immediately when device state changes.
+          self.recordRouteFailure(for: device, permanent: false)
           self.message = error
         }
       }
@@ -451,13 +559,15 @@ func configFor(_ p: DeviceProfile, rate: Double) -> DEQConfig {
     } else {
       if let route = routes.removeValue(forKey: uid) { destroyRoute(route) }
       stats.removeValue(forKey: uid)
+      pendingUpdates.remove(uid)
       message = "EQ is off for this device. It plays normally."
     }
     save()
     refresh()
   }
-  func markRouteStalled(uid: String) {
+  func markRouteStalled(uid: String, generation: UInt64? = nil) {
     guard creatingRoutes.contains(uid) else { return }
+    if let generation, creationGeneration[uid] != generation { return }
     stalledRoutes.insert(uid)
     message = "macOS audio is taking too long to respond. Quit DeviceEQ and restart the Mac if EQ remains unavailable. Your profiles are saved."
   }
@@ -485,12 +595,18 @@ func configFor(_ p: DeviceProfile, rate: Double) -> DEQConfig {
     let oldRoutes = Array(routes.values)
     routes.removeAll()
     stats.removeAll()
+    pendingUpdates.removeAll()
+    stalledRoutes.removeAll()
     for route in oldRoutes { destroyRoute(route) }
   }
   func shutdown(completion: @escaping () -> Void) {
     readyForAudio = false
     sleeping = true
+    cancelDragEdit()
     timer?.invalidate()
+    let center = NSWorkspace.shared.notificationCenter
+    for observer in workspaceObservers { center.removeObserver(observer) }
+    workspaceObservers.removeAll()
     stopAll()
     finishShutdown(completion: completion)
   }
@@ -506,11 +622,13 @@ func configFor(_ p: DeviceProfile, rate: Double) -> DEQConfig {
     }
   }
   func undo() {
+    cancelDragEdit()
     guard let p = history[selectedUID]?.popLast() else { return }
     redoHistory[selectedUID, default: []].append(current)
     restoreEQHistory(p)
   }
   func redo() {
+    cancelDragEdit()
     guard let p = redoHistory[selectedUID]?.popLast() else { return }
     history[selectedUID, default: []].append(current)
     restoreEQHistory(p)
@@ -520,6 +638,9 @@ func configFor(_ p: DeviceProfile, rate: Double) -> DEQConfig {
     profile.routeEnabled = current.routeEnabled
     profile.bypass = current.bypass
     library.profiles[selectedUID] = profile
+    if let selected = selectedBand, !profile.bands.contains(where: { $0.id == selected }) {
+      selectedBand = nil
+    }
     apply(uid: selectedUID)
     save()
   }
@@ -636,6 +757,9 @@ func configFor(_ p: DeviceProfile, rate: Double) -> DEQConfig {
       $0.metadata = p.metadata ?? [:]
       $0.curves = p.curves
       $0.sourceCurves = p.sourceCurves
+    }
+    if let selected = selectedBand, !p.bands.contains(where: { $0.id == selected }) {
+      selectedBand = nil
     }
   }
 

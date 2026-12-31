@@ -15,7 +15,12 @@ for ARCH in $ARCHS; do
 done
 # Tests link the native-architecture objects under their historical names.
 NATIVE=$(uname -m)
-if [ -f "$BUILD/DSP-$NATIVE.o" ]; then cp "$BUILD/DSP-$NATIVE.o" "$BUILD/DSP.o"; cp "$BUILD/AudioBridge-$NATIVE.o" "$BUILD/AudioBridge.o"; fi
+case " $ARCHS " in
+  *" $NATIVE "*)
+    cp "$BUILD/DSP-$NATIVE.o" "$BUILD/DSP.o"
+    cp "$BUILD/AudioBridge-$NATIVE.o" "$BUILD/AudioBridge.o"
+    ;;
+esac
 lipo -create "${SLICES[@]}" -output "$APP/Contents/MacOS/DeviceEQ"
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleExecutable</key><string>DeviceEQ</string><key>CFBundleIdentifier</key><string>org.deviceeq.app</string><key>CFBundleName</key><string>DeviceEQ</string><key>CFBundleDisplayName</key><string>DeviceEQ</string><key>CFBundleIconFile</key><string>DeviceEQ</string><key>CFBundleVersion</key><string>20</string><key>CFBundleShortVersionString</key><string>0.4.8</string><key>LSMinimumSystemVersion</key><string>14.2</string><key>NSAudioCaptureUsageDescription</key><string>DeviceEQ equalizes your selected sound outputs locally. Audio is never uploaded.</string><key>LSUIElement</key><true/><key>NSHighResolutionCapable</key><true/></dict></plist>

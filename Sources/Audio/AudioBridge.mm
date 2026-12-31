@@ -55,11 +55,18 @@ static AudioObjectID findDevice(NSString *uid) {
             return id;
     return 0;
 }
-static double sampleRate(AudioObjectID id) {
-    double r = 48000;
+static bool readSampleRate(AudioObjectID id, double &outRate) {
+    double r = 0;
     UInt32 n = sizeof(r);
     auto a = address(kAudioDevicePropertyNominalSampleRate);
-    AudioObjectGetPropertyData(id, &a, 0, nullptr, &n, &r);
+    if (AudioObjectGetPropertyData(id, &a, 0, nullptr, &n, &r) != noErr || !std::isfinite(r) || r <= 0)
+        return false;
+    outRate = r;
+    return true;
+}
+static double sampleRate(AudioObjectID id) {
+    double r = 48000;
+    readSampleRate(id, r);
     return r;
 }
 static AudioObjectID defaultDevice(UInt32 selector = kAudioHardwarePropertyDefaultOutputDevice) {
@@ -364,6 +371,10 @@ char *DEQDevicesJSON() {
     }
     return json(result);
 }
+struct ListenerRegistration {
+    AudioObjectID object;
+    AudioObjectPropertyAddress address;
+};
 struct DEQRoute {
     AudioObjectID physical = 0, endpoint = 0, tap = 0;
     AudioDeviceIOProcID proc = nullptr;
@@ -379,7 +390,8 @@ struct DEQRoute {
     uint64_t samples = 0;
     std::atomic<double> inputRMS{0}, outputRMS{0};
     std::atomic<bool> selected{false}, invalid{false};
-    bool started = false, listeners = false;
+    bool started = false;
+    std::vector<ListenerRegistration> registeredListeners;
     std::string physicalUID;
     int leaseFD = -1;
     bool leaseOwnsRecord = false, physicalMode = false;
@@ -466,50 +478,53 @@ static OSStatus io(AudioObjectID, const AudioTimeStamp *, const AudioBufferList 
     return noErr;
 }
 // All route control calls must be serialized on the application's main/control thread.
-// HAL listeners only publish invalidation; they never mutate DSP or destroy callback state.
-static OSStatus changed(AudioObjectID object, UInt32 count, const AudioObjectPropertyAddress *properties,
-                        void *context) {
+// HAL listeners only publish invalidation; they never call back into HAL or mutate DSP state.
+static OSStatus changed(AudioObjectID, UInt32, const AudioObjectPropertyAddress *, void *context) {
     auto *r = (DEQRoute *)context;
-    if (object == kAudioObjectSystemObject)
-        return noErr; /* Device-list events include our own aggregate creation. Never call HAL from this
-                         listener: the serial control poll checks disconnection and format changes. */
     r->invalid.store(true, std::memory_order_release);
     return noErr;
 }
-static std::array<AudioObjectPropertyAddress, 3> routeProperties() {
-    return {address(kAudioDevicePropertyNominalSampleRate), address(kAudioDevicePropertyDeviceIsAlive),
-            address(kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeOutput)};
+static void removeListeners(DEQRoute *r) {
+    for (auto &entry : r->registeredListeners)
+        AudioObjectRemovePropertyListener(entry.object, &entry.address, changed, r);
+    r->registeredListeners.clear();
 }
 static OSStatus addListeners(DEQRoute *r) {
-    auto properties = routeProperties();
-    size_t added = 0;
-    for (auto &a : properties) {
-        OSStatus st = AudioObjectAddPropertyListener(r->physical, &a, changed, r);
-        if (st) {
-            for (size_t i = 0; i < added; i++)
-                AudioObjectRemovePropertyListener(r->physical, &properties[i], changed, r);
+    auto registerOne = [&](AudioObjectID object, AudioObjectPropertyAddress prop, bool required) -> OSStatus {
+        if (!object)
+            return noErr;
+        if (!required && !AudioObjectHasProperty(object, &prop))
+            return noErr;
+        OSStatus st = AudioObjectAddPropertyListener(object, &prop, changed, r);
+        if (st == noErr)
+            r->registeredListeners.push_back({object, prop});
+        return st;
+    };
+    const std::array<std::pair<AudioObjectPropertyAddress, bool>, 4> physicalProps = {{
+        {address(kAudioDevicePropertyNominalSampleRate), true},
+        {address(kAudioDevicePropertyDeviceIsAlive), true},
+        {address(kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeOutput), true},
+        {address(kAudioDevicePropertyStreamConfiguration, kAudioObjectPropertyScopeInput), false},
+    }};
+    for (const auto &item : physicalProps) {
+        OSStatus st = registerOne(r->physical, item.first, item.second);
+        if (st != noErr) {
+            removeListeners(r);
             return st;
         }
-        added++;
     }
-    auto list = address(kAudioHardwarePropertyDevices);
-    OSStatus st = AudioObjectAddPropertyListener(kAudioObjectSystemObject, &list, changed, r);
-    if (st) {
-        for (auto &a : properties)
-            AudioObjectRemovePropertyListener(r->physical, &a, changed, r);
-        return st;
+    const std::array<AudioObjectPropertyAddress, 2> endpointProps = {
+        address(kAudioDevicePropertyNominalSampleRate),
+        address(kAudioDevicePropertyDeviceIsAlive),
+    };
+    for (const auto &prop : endpointProps) {
+        OSStatus st = registerOne(r->endpoint, prop, false);
+        if (st != noErr) {
+            removeListeners(r);
+            return st;
+        }
     }
-    r->listeners = true;
     return noErr;
-}
-static void removeListeners(DEQRoute *r) {
-    if (!r->listeners)
-        return;
-    for (auto &a : routeProperties())
-        AudioObjectRemovePropertyListener(r->physical, &a, changed, r);
-    auto list = address(kAudioHardwarePropertyDevices);
-    AudioObjectRemovePropertyListener(kAudioObjectSystemObject, &list, changed, r);
-    r->listeners = false;
 }
 static OSStatus validateStreams(AudioObjectID d, UInt32 scope, UInt32 skipStreams = 0) {
     auto a = address(kAudioDevicePropertyStreams, scope);
@@ -635,7 +650,11 @@ static DEQRoute *prepareRoute(const char *deviceUID, const DEQConfig *config, bo
             DEQRouteDestroy(r);
             return nullptr;
         }
-        r->rate = sampleRate(r->physical);
+        if (!readSampleRate(r->physical, r->rate)) {
+            lastError = @"The physical output sample rate is temporarily unavailable.";
+            DEQRouteDestroy(r);
+            return nullptr;
+        }
         r->inputSkip = channels(r->physical, kAudioObjectPropertyScopeInput);
         DEQConfig cfg = *config;
         cfg.sampleRate = r->rate;
@@ -871,7 +890,8 @@ char *DEQRouteStatsJSON(DEQRoute *r) {
         @"outputRMS" : @(r->outputRMS.load()),
         @"bufferFrames" : @(uintProperty(r->endpoint, kAudioDevicePropertyBufferFrameSize)),
         @"bufferPeriodMs" :
-            @(1000.0 * uintProperty(r->endpoint, kAudioDevicePropertyBufferFrameSize) / r->rate),
+            @(r->rate > 0 ? 1000.0 * uintProperty(r->endpoint, kAudioDevicePropertyBufferFrameSize) / r->rate
+                          : 0.0),
         @"hardwareLatencyFrames" :
             @(uintProperty(r->physical, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeOutput)),
         @"safetyOffsetFrames" :

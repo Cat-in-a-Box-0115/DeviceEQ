@@ -123,3 +123,48 @@ Build and strict signature checks passed. Installed light-mode graph visually ch
 ## Version 0.4.8 editor cleanup
 
 Build and strict bundle signature verification passed. The installed windowed editor was visually checked: the EQ badge is vertically centered beside the device name, the five-band shortcut is absent, Undo/Redo use arrow icons with accessible names and hover help, and Import/Export fit without truncated labels. The redundant per-device profile line is now hover help. DSP and saved-profile behavior were unchanged.
+
+## Unreleased (post-0.4.8 audits, tests and offline benchmarks)
+
+### Universal build and x86_64 test verification (issue #1)
+- `ARCHS="arm64 x86_64" ./build.sh` built cleanly; `lipo -info` confirmed `x86_64 arm64` slices in both `DeviceEQ.app/Contents/MacOS/DeviceEQ` and `DeviceEQ.app/Contents/Resources/route-tone`, and `codesign --verify --deep --strict` passed.
+- `TEST_ARCHS="arm64 x86_64" ./Tests/verify.sh` passed all DSP, 72,900-ramp stability, APO parser, display-cache and model regression tests for both `arm64` (native) and `x86_64` (under Rosetta on Apple M1 Max, macOS 27.3.1).
+- **Still untested:** running the app with live Core Audio taps on a real Intel Mac. Intel hardware support remains unclaimed until tested on real Intel hardware.
+
+### Graph interaction audit and unit tests (issue #2)
+- Extracted shared `GraphPlotGeometry` and `GraphDragState` (`Sources/App/GraphInteraction.swift`) used by both `ResponseGraph` and `ModelTests.swift`.
+- Fixed bugs found during audit: multi-frame drags now coalesce into a single Undo entry and a single disk save on release; crossing the 3 pt drag threshold latches for the remainder of the drag instead of creating a deadzone near the start point; selecting a Right-channel band plots its right-channel response instead of a flat 0 dB line; gain-less filters (`highPass`, `lowPass`, `notch`) plot and hit-test at 0 dB without mutating their stored gain; switching devices or closing the view resets drag state cleanly.
+- Automated unit tests cover 12 pt hit-testing, sub-3 pt clicks, empty-space deselection/drags, edge and Nyquist clamping, gain-less filters, right-channel single-band curves, and single-Undo coalescing.
+- **Still manual:** live pointer interaction on the rendered SwiftUI `Canvas` in the running app (`docs/QA.md`).
+
+### Offline DSP CPU and memory benchmarks (issue #3)
+- Scope: **offline DSP microbenchmark only** (`Tests/DSP/Benchmark.cpp`, 512-frame stereo Float32 blocks, 120 seconds of audio equivalent per case; no live Core Audio tap, aggregate device, or SwiftUI process).
+- `DSP.cpp` runs all 64 biquad slots unconditionally (identity coefficients for unused slots), so per-sample DSP cost stays nearly constant across 0, 10 and 64 bands.
+- Measured on Apple M1 Max, macOS 27.3.1 (`bufferDeadline` = 10,666.7 µs at 48 kHz, 5,333.3 µs at 96 kHz):
+
+| Arch (environment) | Scenario | Est. 1-core CPU | p50 block | p99 block | Max block | Peak RSS |
+|---|---|---:|---:|---:|---:|---:|
+| `arm64` (native M1 Max) | 0 bands, 1 output, 48 kHz | 0.897% | 94.1 µs | 125.9 µs | 439.4 µs | 1.58 MB |
+| `arm64` (native M1 Max) | 10 bands, 1 output, 48 kHz | 0.891% | 93.3 µs | 121.5 µs | 202.3 µs | 1.59 MB |
+| `arm64` (native M1 Max) | 64 bands, 1 output, 48 kHz | 0.944% | 99.5 µs | 125.7 µs | 212.2 µs | 1.62 MB |
+| `arm64` (native M1 Max) | 10 bands, 2 outputs, 48 kHz | 1.780% | 186.9 µs | 225.5 µs | 286.9 µs | 1.75 MB |
+| `arm64` (native M1 Max) | 64 bands, 2 outputs, 48 kHz | 1.881% | 198.0 µs | 237.6 µs | 358.5 µs | 1.88 MB |
+| `arm64` (native M1 Max) | 64 bands, 1 output, 96 kHz | 1.878% | 98.5 µs | 123.0 µs | 203.1 µs | 1.88 MB |
+| `x86_64` (Rosetta on M1 Max) | 10 bands, 1 output, 48 kHz | 1.425% | 148.8 µs | 192.1 µs | 255.2 µs | 3.56 MB |
+| `x86_64` (Rosetta on M1 Max) | 64 bands, 1 output, 48 kHz | 1.492% | 156.0 µs | 198.3 µs | 2,054.3 µs | 3.72 MB |
+| `x86_64` (Rosetta on M1 Max) | 64 bands, 2 outputs, 48 kHz | 2.941% | 309.9 µs | 369.2 µs | 532.3 µs | 3.88 MB |
+| `x86_64` (Rosetta on M1 Max) | 64 bands, 1 output, 96 kHz | 2.946% | 154.9 µs | 195.5 µs | 312.7 µs | 4.05 MB |
+
+- 64-band `EQDisplayCache` (UI response/headroom calculation): cold 49.52 ms / 100 cached reads 0.07 ms (`arm64`); cold 91.35 ms / 100 cached reads 0.22 ms (`x86_64` Rosetta).
+- **Still manual:** live running-app CPU and memory sampling with `./Scripts/measure-usage.sh 60` while playing audio (idle, 10 bands, 64 bands, two outputs).
+
+### Sleep/wake, sample-rate and reconnect recovery audit (issue #4)
+- Audited `Sources/Audio/AudioBridge.mm` and `Sources/App/Models.swift` and fixed real recovery bugs:
+  - Added tracked Core Audio property listeners for physical input stream configuration (preventing stale `inputSkip` when Bluetooth mic/HFP changes) and aggregate endpoint sample rate / alive state; removed the unused system device-list no-op listener; checked `readSampleRate` failure instead of silently assuming 48 kHz.
+  - Included Core Audio `AudioObjectID` in `deviceState` and route teardown checks so fast disconnect/reconnect or `coreaudiod` device recreation always rebuilds the route.
+  - Replaced single-failure permanent lockout with bounded exponential backoff (up to 3 automatic retries at 1 s, 2 s, 4 s) for transient wake/rate-change/Bluetooth bring-up failures while keeping immediate hold for deterministic mismatches (non-stereo channels or bands above Nyquist) until format/device changes.
+  - Verified live device ID/channels/sample rate when an async route creation completes so stale-format routes are discarded and rebuilt instead of installed.
+  - Scoped the 10-second stalled-startup timer by per-device creation generation so an earlier creation cannot mark a newer creation unavailable.
+  - Cleared prior transient failure state, pending updates and stalled flags on wake (`handleDidWake`), ran sleep/wake handlers synchronously on main, and removed `NSWorkspace` observers on shutdown/deinit.
+- Unit tests in `Tests/App/ModelTests.swift` cover teardown triggers, `AudioObjectID` changes, retry backoff vs deterministic incompatibility, sleep/wake state reset, and stale generation tokens.
+- **Still manual:** live macOS sleep/wake, Audio MIDI Setup sample-rate switching, AirPods case disconnect/reconnect, and USB DAC replug checks (`docs/QA.md`).

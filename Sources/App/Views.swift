@@ -92,7 +92,7 @@ struct ContentView: View {
       }
       .onAppear { if !AppPreferences.shared.guideCompleted { startTour() } }
       .onReceive(NotificationCenter.default.publisher(for: .showDeviceEQGuide)) { _ in startTour() }
-      .onChange(of: store.selectedUID) { _, _ in presetName = ""; showingProfiles = false; pendingUpdate = nil; pendingDelete = nil; store.selectedBand = nil }
+      .onChange(of: store.selectedUID) { _, _ in store.cancelDragEdit(); presetName = ""; showingProfiles = false; pendingUpdate = nil; pendingDelete = nil; store.selectedBand = nil }
       .toolbar {
         ToolbarItem(placement: .primaryAction) {
           SettingsLink { Image(systemName: "gearshape") }.help("Settings").accessibilityLabel("Settings")
@@ -353,16 +353,7 @@ struct BandRow: View {
 }
 struct ResponseGraph: View {
   @EnvironmentObject var store: Store
-  @State private var trackingDrag = false
-  @State private var draggedBand: UUID?
-  private func hitBand(at point: CGPoint, size: CGSize) -> UUID? {
-    let w = max(1, size.width - 66), h = max(1, size.height - 44)
-    return store.current.bands.map { band -> (UUID, CGFloat) in
-      let x = 42 + CGFloat(log10(max(20, min(20000, band.frequency)) / 20) / 3) * w
-      let y = 20 + CGFloat((24 - max(-24, min(24, band.gain))) / 48) * h
-      return (band.id, hypot(x - point.x, y - point.y))
-    }.filter { $0.1 <= 12 }.min(by: { $0.1 < $1.1 })?.0
-  }
+  @State private var dragState = GraphDragState()
   var body: some View {
     let profile = store.current
     let rate = store.rate
@@ -374,17 +365,17 @@ struct ResponseGraph: View {
       guard let selected else { return [] }
       var single = profile
       single.bands = [selected]
-      return store.displayCache.response(single, rate: rate, channel: 0)
+      let channel: Int32 = selected.channel == "right" ? 1 : 0
+      return store.displayCache.response(single, rate: rate, channel: channel)
     }()
     return GeometryReader { geo in
       Canvas { ctx, size in
-        let inset = CGSize(width: 42, height: 20)
-        let w = size.width - inset.width - 24
-        let h = size.height - 44
+        let geometry = GraphPlotGeometry(size: size)
+        guard geometry.isValid else { return }
+        let w = geometry.plotWidth
+        let h = geometry.plotHeight
         func xy(_ f: Double, _ db: Double) -> CGPoint {
-          CGPoint(
-            x: inset.width + CGFloat(log10(max(20, min(20000, f)) / 20) / 3) * w,
-            y: inset.height + CGFloat((24 - max(-24, min(24, db))) / 48) * h)
+          geometry.point(frequency: f, gain: db)
         }
         // Logarithmic minor divisions retain the familiar APO response-plot scale.
         let labeledFrequencies: [Double] = w >= 650
@@ -397,8 +388,8 @@ struct ResponseGraph: View {
             let x = xy(f, 0).x
             let major = division == 1 || labeledFrequencies.contains(f)
             var p = Path()
-            p.move(to: CGPoint(x: x, y: 20))
-            p.addLine(to: CGPoint(x: x, y: h + 20))
+            p.move(to: CGPoint(x: x, y: GraphPlotGeometry.topInset))
+            p.addLine(to: CGPoint(x: x, y: h + GraphPlotGeometry.topInset))
             ctx.stroke(p, with: .color(.secondary.opacity(major ? 0.24 : 0.12)),
               lineWidth: major ? 0.8 : 0.5)
           }
@@ -406,13 +397,13 @@ struct ResponseGraph: View {
         for f in labeledFrequencies {
           let label = f >= 1000 ? "\(Int(f / 1000))k" : "\(Int(f))"
           ctx.draw(Text(label).font(.system(size: 10, design: .monospaced))
-            .foregroundColor(.secondary), at: CGPoint(x: xy(f, 0).x, y: h + 32))
+            .foregroundColor(.secondary), at: CGPoint(x: xy(f, 0).x, y: h + GraphPlotGeometry.topInset + 12))
         }
         for db in stride(from: -24, through: 24, by: 3) {
           let y = xy(20, Double(db)).y
           var p = Path()
-          p.move(to: CGPoint(x: 42, y: y))
-          p.addLine(to: CGPoint(x: w + 42, y: y))
+          p.move(to: CGPoint(x: GraphPlotGeometry.leftInset, y: y))
+          p.addLine(to: CGPoint(x: w + GraphPlotGeometry.leftInset, y: y))
           let major = db % 6 == 0
           ctx.stroke(p, with: .color(.secondary.opacity(db == 0 ? 0.65 : major ? 0.24 : 0.12)),
             lineWidth: db == 0 ? 1 : major ? 0.8 : 0.5)
@@ -437,42 +428,38 @@ struct ResponseGraph: View {
         if !rightResponse.isEmpty { plot(rightResponse, .orange) }
         if let b = selected {
           plot(selectedResponse, .blue)
-          let point = xy(b.frequency, b.gain)
+          let point = geometry.point(for: b)
           ctx.fill(
             Path(ellipseIn: CGRect(x: point.x - 5, y: point.y - 5, width: 10, height: 10)),
             with: .color(.blue))
         }
       }
         .contentShape(Rectangle()).gesture(
-        DragGesture(minimumDistance: 3).onChanged { v in
-          let w = max(1, geo.size.width - 66)
-          let h = max(1, geo.size.height - 44)
-          if !trackingDrag {
-            trackingDrag = true
-            // Hit-test in screen points so clicking empty space only clears selection.
-            draggedBand = hitBand(at: v.startLocation, size: geo.size)
-            store.selectedBand = draggedBand
-          }
-          guard let id = draggedBand,
-            hypot(v.translation.width, v.translation.height) >= 3 else { return }
-          let x = max(0, min(1, (v.location.x - 42) / w))
-          let y = max(0, min(1, (v.location.y - 20) / h))
-          let f = 20 * pow(1000, Double(x))
-          let gain = 24 - 48 * Double(y)
-          store.edit { p in
-            if let i = p.bands.firstIndex(where: { $0.id == id }) {
-              p.bands[i].frequency = min(f, store.rate * 0.49)
-              if !["highPass", "lowPass", "notch"].contains(p.bands[i].type) {
-                p.bands[i].gain = gain
-              }
+          DragGesture(minimumDistance: 0).onChanged { v in
+            switch dragState.changed(
+              startLocation: v.startLocation, location: v.location, translation: v.translation,
+              size: geo.size, bands: store.current.bands, sampleRate: store.rate)
+            {
+            case .none:
+              break
+            case .select(let id):
+              store.selectedBand = id
+            case .drag(let id, let frequency, let gain, let started):
+              if store.selectedBand != id { store.selectedBand = id }
+              if started { store.beginDragEdit() }
+              store.updateDragBand(id: id, frequency: frequency, gain: gain)
             }
-          }
-        }.onEnded { _ in
-          trackingDrag = false
-          draggedBand = nil
-        }).simultaneousGesture(SpatialTapGesture().onEnded { v in
-          store.selectedBand = hitBand(at: v.location, size: geo.size)
-        })
+          }.onEnded { _ in
+            if dragState.ended() { store.endDragEdit() }
+          })
+        .onChange(of: store.selectedUID) { _, _ in
+          dragState.reset()
+          store.cancelDragEdit()
+        }
+        .onDisappear {
+          dragState.reset()
+          store.cancelDragEdit()
+        }
     }.accessibilityLabel("EQ frequency response. Select a band to drag its frequency and gain. Click empty graph space to deselect.")
   }
 }

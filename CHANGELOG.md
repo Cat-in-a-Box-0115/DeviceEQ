@@ -4,6 +4,9 @@
 
 - Import Equalizer APO presets saved as UTF-16 (Windows Notepad "Unicode"), and show a clear message for other encodings.
 - Accept extra spaces in `Channel: L R` lines.
+- Coalesce graph band drags into a single Undo step, latch the 3 pt drag threshold smoothly, plot Right-only selected bands on the right channel, and place gain-less filter handles (`highPass`, `lowPass`, `notch`) on the 0 dB line.
+- Improve sleep/wake, sample-rate change, and Bluetooth/USB reconnect recovery with bounded retry backoff, `AudioObjectID` change detection, input-stream and aggregate listeners, and generation-scoped startup timeouts.
+- Support dual-architecture (`arm64` and `x86_64`) verification in `Tests/verify.sh` and multi-scenario offline DSP benchmarking in `Tests/DSP/Benchmark.cpp`.
 
 ## 0.4.8
 
